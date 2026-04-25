@@ -1,0 +1,1033 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  UploadCloud, 
+  Folder as FolderIcon, 
+  File as FileIcon, 
+  Check, 
+  Copy, 
+  Download, 
+  AlertCircle, 
+  RotateCcw,
+  ArrowRight,
+  FolderSync,
+  Loader2,
+  Sparkles,
+  X,
+  Plus,
+  Minus,
+  FileDiff,
+  Menu,
+  Search,
+  Archive
+} from 'lucide-react';
+
+// --- TYPES & INTERFACES ---
+
+type ResolutionType = 'source' | 'incoming' | 'both' | 'ai' | null;
+
+interface EqualChunk {
+  id: string;
+  type: 'equal';
+  lines: string[];
+}
+
+interface ConflictChunk {
+  id: string;
+  type: 'conflict';
+  current: string[];
+  incoming: string[];
+  resolvedWith: ResolutionType;
+  resolvedLines: string[];
+  aiResolving: boolean;
+  aiExplanationLoading: boolean;
+  explanation: string | null;
+}
+
+type Chunk = EqualChunk | ConflictChunk;
+
+interface ProjectFile {
+  path: string;
+  status: 'added' | 'deleted' | 'modified' | 'identical' | 'binary';
+  sourceContent?: string;
+  incomingContent?: string;
+  chunks: Chunk[];
+  isResolved: boolean;
+}
+
+interface ToastState {
+  message: string;
+  type: 'success' | 'error' | 'ai';
+}
+
+// --- GEMINI API SETUP ---
+const apiKey = ""; // API key will be provided by the environment
+
+const fetchWithRetry = async (url: string, options: RequestInit, retries = 5): Promise<any> => {
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (i === retries - 1) throw error;
+      await new Promise(res => setTimeout(res, delays[i]));
+    }
+  }
+};
+
+const callGemini = async (userPrompt: string, systemPrompt = "You are a helpful AI assistant."): Promise<string> => {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  const payload = {
+    contents: [{ parts: [{ text: userPrompt }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] }
+  };
+  const result = await fetchWithRetry(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return result.candidates?.[0]?.content?.parts?.[0]?.text || "";
+};
+
+// --- UTILITIES ---
+
+const isTextFile = (filename: string): boolean => {
+  const ext = filename.split('.').pop()?.toLowerCase();
+  const textExts = ['txt', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'json', 'md', 'csv', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'php', 'rb', 'sh', 'env', 'xml', 'yaml', 'yml'];
+  return !!ext && textExts.includes(ext);
+};
+
+const normalizePath = (fullPath: string): string => {
+  const parts = fullPath.split('/');
+  parts.shift(); // Remove the root folder name
+  return parts.join('/');
+};
+
+const generateFinalContent = (chunks: Chunk[], sourceName: string, incomingName: string): { content: string, hasUnresolved: boolean } => {
+  let lines: string[] = [];
+  let hasUnresolved = false;
+  chunks.forEach(chunk => {
+    if (chunk.type === 'equal') {
+      lines.push(...chunk.lines);
+    } else if (chunk.type === 'conflict') {
+      if (chunk.resolvedWith) {
+        lines.push(...chunk.resolvedLines);
+      } else {
+        hasUnresolved = true;
+        lines.push(`<<<<<<< Current Change (${sourceName})`);
+        lines.push(...chunk.current);
+        lines.push(`=======`);
+        lines.push(...chunk.incoming);
+        lines.push(`>>>>>>> Incoming Change (${incomingName})`);
+      }
+    }
+  });
+  return { content: lines.join('\n'), hasUnresolved };
+};
+
+const computeDiff = (oldText: string, newText: string): Chunk[] => {
+  const oldLines = oldText.split(/\r?\n/);
+  const newLines = newText.split(/\r?\n/);
+
+  let start = 0;
+  while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
+    start++;
+  }
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  const midOld = oldLines.slice(start, oldEnd + 1);
+  const midNew = newLines.slice(start, newEnd + 1);
+
+  const m = midOld.length;
+  const n = midNew.length;
+  let lcsMid: string[] = [];
+
+  if (m > 0 && n > 0) {
+    if (m * n > 10000000) {
+      lcsMid = []; // Fallback for extremely large diffs
+    } else {
+      const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+      for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+          if (midOld[i - 1] === midNew[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
+          else dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+        }
+      }
+      let i = m, j = n;
+      while (i > 0 && j > 0) {
+        if (midOld[i - 1] === midNew[j - 1]) {
+          lcsMid.unshift(midOld[i - 1]);
+          i--; j--;
+        } else if (dp[i - 1][j] > dp[i][j - 1]) {
+          i--;
+        } else {
+          j--;
+        }
+      }
+    }
+  }
+
+  const lcsLines = [
+    ...oldLines.slice(0, start),
+    ...lcsMid,
+    ...oldLines.slice(oldEnd + 1)
+  ];
+  let i = 0, j = 0;
+  const chunks: Chunk[] = [];
+  const generateId = () => Math.random().toString(36).substring(2, 9);
+  
+  for (let k = 0; k < lcsLines.length; k++) {
+    const commonLine = lcsLines[k];
+    const removed: string[] = [];
+    const added: string[] = [];
+
+    while (i < oldLines.length && oldLines[i] !== commonLine) removed.push(oldLines[i++]);
+    while (j < newLines.length && newLines[j] !== commonLine) added.push(newLines[j++]);
+
+    if (removed.length > 0 || added.length > 0) {
+      chunks.push({ 
+        id: generateId(), type: 'conflict', current: removed, incoming: added, 
+        resolvedWith: null, resolvedLines: [], aiResolving: false, aiExplanationLoading: false, explanation: null
+      });
+    }
+
+    let lastChunk = chunks[chunks.length - 1];
+    if (!lastChunk || lastChunk.type !== 'equal') {
+      chunks.push({ id: generateId(), type: 'equal', lines: [commonLine] });
+    } else {
+      lastChunk.lines.push(commonLine);
+    }
+    i++; j++;
+  }
+
+  const tailRemoved: string[] = [];
+  const tailAdded: string[] = [];
+  while (i < oldLines.length) tailRemoved.push(oldLines[i++]);
+  while (j < newLines.length) tailAdded.push(newLines[j++]);
+  if (tailRemoved.length > 0 || tailAdded.length > 0) {
+    chunks.push({ 
+      id: generateId(), type: 'conflict', current: tailRemoved, incoming: tailAdded, 
+      resolvedWith: null, resolvedLines: [], aiResolving: false, aiExplanationLoading: false, explanation: null
+    });
+  }
+
+  return chunks;
+};
+
+// --- COMPONENTS ---
+
+const Toast: React.FC<{ message: string; type?: 'success' | 'error' | 'ai'; onClose: () => void }> = ({ message, type = 'success', onClose }) => {
+  useEffect(() => {
+    if (!message) return;
+    const timer = setTimeout(onClose, 3000);
+    return () => clearTimeout(timer);
+  }, [message, onClose]);
+  
+  if (!message) return null;
+
+  return (
+    <div className={`fixed bottom-6 right-6 px-4 py-3 rounded-lg shadow-xl flex items-center gap-3 z-50 animate-bounce-in text-sm font-medium ${
+      type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-800 text-white'
+    }`}>
+      {type === 'error' ? <AlertCircle size={18} /> : <Check size={18} className={type === 'success' ? 'text-emerald-400' : 'text-purple-400'} />}
+      {message}
+    </div>
+  );
+};
+
+const FolderUploader: React.FC<{ 
+  label: string; 
+  description: string; 
+  fileCount: number; 
+  onFilesSelect: (files: File[] | FileList) => void; 
+  onClear: () => void; 
+  accentColor: 'rose' | 'emerald' 
+}> = ({ label, description, fileCount, onFilesSelect, onClear, accentColor }) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    if (e.target.files && e.target.files.length > 0) {
+      onFilesSelect(e.target.files);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    
+    const files: File[] = [];
+    const promises: Promise<void>[] = [];
+
+    // Recursively read directories to preserve folder structure
+    const readEntry = (entry: any, path: string = '') => {
+      return new Promise<void>((resolve) => {
+        if (entry.isFile) {
+          entry.file((file: File) => {
+            // Reconstruct webkitRelativePath for dropped files
+            Object.defineProperty(file, 'webkitRelativePath', {
+              value: path + file.name,
+              writable: false
+            });
+            files.push(file);
+            resolve();
+          });
+        } else if (entry.isDirectory) {
+          const dirReader = entry.createReader();
+          const readEntries = () => {
+            dirReader.readEntries((entries: any[]) => {
+              if (entries.length === 0) {
+                resolve();
+              } else {
+                const entryPromises = entries.map(e => readEntry(e, path + entry.name + '/'));
+                Promise.all(entryPromises).then(() => readEntries()); // read until empty
+              }
+            });
+          };
+          readEntries();
+        } else {
+          resolve();
+        }
+      });
+    };
+
+    if (e.dataTransfer.items) {
+      for (let i = 0; i < e.dataTransfer.items.length; i++) {
+        const item = e.dataTransfer.items[i];
+        if (item.kind === 'file' && item.webkitGetAsEntry) {
+          const entry = item.webkitGetAsEntry();
+          if (entry) {
+            promises.push(readEntry(entry));
+          }
+        }
+      }
+    }
+    
+    await Promise.all(promises);
+    if (files.length > 0) {
+      onFilesSelect(files);
+    }
+  };
+  
+  if (fileCount > 0) {
+    return (
+      <div className={`flex flex-col items-center justify-center p-6 border-2 border-solid rounded-xl bg-slate-50 border-${accentColor}-200 transition-all`}>
+        <FolderIcon size={36} className={`text-${accentColor}-500 mb-2`} />
+        <p className="font-semibold text-slate-800 truncate max-w-xs">{label} Selected</p>
+        <p className="text-xs text-slate-500 mb-4">{fileCount} files loaded</p>
+        <button 
+          onClick={onClear}
+          className="text-sm px-3 py-1 text-slate-600 hover:bg-slate-200 rounded-md transition-colors"
+        >
+          Remove Folder
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div 
+      className={`relative flex flex-col items-center justify-center p-8 border-2 border-dashed rounded-xl transition-all cursor-pointer group hover:border-${accentColor}-400 hover:bg-${accentColor}-50 ${isDragging ? `border-${accentColor}-500 bg-${accentColor}-50 scale-105` : 'border-slate-300'}`}
+      onClick={() => fileInputRef.current?.click()}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input 
+        ref={fileInputRef} 
+        type="file" 
+        className="hidden" 
+        onChange={handleChange} 
+        multiple
+        {...{ webkitdirectory: "true", directory: "true" } as any}
+      />
+      <div className={`p-4 rounded-full mb-3 bg-${accentColor}-100 text-${accentColor}-600 group-hover:scale-110 transition-transform ${isDragging ? 'scale-110' : ''}`}>
+        <UploadCloud size={28} />
+      </div>
+      <p className="font-semibold text-slate-700">{isDragging ? "Drop folder here" : label}</p>
+      <p className="text-sm text-slate-500 mt-1 text-center">{isDragging ? "Release to upload" : description}</p>
+      <p className="text-xs text-slate-400 mt-4 font-medium">{isDragging ? "..." : "Click or drag & drop folder"}</p>
+    </div>
+  );
+};
+
+export default function App() {
+  const [sourceFiles, setSourceFiles] = useState<File[]>([]);
+  const [incomingFiles, setIncomingFiles] = useState<File[]>([]);
+  
+  const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isComparingMode, setIsComparingMode] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  
+  const [toast, setToast] = useState<ToastState>({ message: '', type: 'success' });
+  
+  // Dynamically load JSZip for exporting entire folders
+  useEffect(() => {
+    if (!(window as any).JSZip) {
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+      script.async = true;
+      document.body.appendChild(script);
+    }
+  }, []);
+
+  const showToast = (message: string, type: 'success' | 'error' | 'ai' = 'success') => {
+    setToast({ message, type });
+  };
+
+  const processFolders = async () => {
+    setIsProcessing(true);
+    
+    setTimeout(async () => {
+      try {
+        const sourceMap = new Map<string, File>();
+        const incomingMap = new Map<string, File>();
+        
+        sourceFiles.forEach(f => sourceMap.set(normalizePath(f.webkitRelativePath), f));
+        incomingFiles.forEach(f => incomingMap.set(normalizePath(f.webkitRelativePath), f));
+        
+        const allPaths = new Set([...sourceMap.keys(), ...incomingMap.keys()]);
+        const newProjectFiles: ProjectFile[] = [];
+        
+        for (const path of allPaths) {
+          const sFile = sourceMap.get(path);
+          const iFile = incomingMap.get(path);
+          
+          if (!isTextFile(path)) {
+            // Handle binary/non-text files briefly
+            if (sFile && iFile) {
+              newProjectFiles.push({ path, status: 'binary', chunks: [], isResolved: true });
+            } else if (sFile) {
+              newProjectFiles.push({ path, status: 'deleted', chunks: [], isResolved: true });
+            } else {
+              newProjectFiles.push({ path, status: 'added', chunks: [], isResolved: true });
+            }
+            continue;
+          }
+
+          let sContent = sFile ? await sFile.text() : undefined;
+          let iContent = iFile ? await iFile.text() : undefined;
+          
+          if (sContent !== undefined && iContent !== undefined) {
+            if (sContent === iContent) {
+              newProjectFiles.push({ path, status: 'identical', sourceContent: sContent, incomingContent: iContent, chunks: [], isResolved: true });
+            } else {
+              const chunks = computeDiff(sContent, iContent);
+              newProjectFiles.push({ 
+                path, status: 'modified', 
+                sourceContent: sContent, incomingContent: iContent, 
+                chunks, isResolved: false 
+              });
+            }
+          } else if (sContent !== undefined) {
+            newProjectFiles.push({ path, status: 'deleted', sourceContent: sContent, chunks: [], isResolved: true });
+          } else if (iContent !== undefined) {
+             newProjectFiles.push({ path, status: 'added', incomingContent: iContent, chunks: [], isResolved: true });
+          }
+        }
+
+        // Sort: Modified first, then Added, Deleted, Identical
+        const sortOrder = { modified: 1, added: 2, deleted: 3, identical: 4, binary: 5 };
+        newProjectFiles.sort((a, b) => sortOrder[a.status] - sortOrder[b.status] || a.path.localeCompare(b.path));
+
+        setProjectFiles(newProjectFiles);
+        setIsComparingMode(true);
+        
+        // Select first modified file by default
+        const firstMod = newProjectFiles.find(f => f.status === 'modified');
+        if (firstMod) setSelectedPath(firstMod.path);
+        
+      } catch (err) {
+        showToast("Error processing folders.", "error");
+        console.error(err);
+      } finally {
+        setIsProcessing(false);
+      }
+    }, 100);
+  };
+
+  const updateFileChunks = (path: string, newChunks: Chunk[]) => {
+    setProjectFiles(prev => prev.map(f => {
+      if (f.path !== path) return f;
+      const isResolved = !newChunks.some(c => c.type === 'conflict' && !c.resolvedWith);
+      return { ...f, chunks: newChunks, isResolved };
+    }));
+  };
+
+  const handleResolve = (chunkId: string, resolutionType: ResolutionType) => {
+    if (!selectedPath) return;
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+
+    const newChunks = file.chunks.map(chunk => {
+      if (chunk.id !== chunkId || chunk.type !== 'conflict') return chunk;
+      let resolvedLines: string[] = [];
+      if (resolutionType === 'source') resolvedLines = [...chunk.current];
+      else if (resolutionType === 'incoming') resolvedLines = [...chunk.incoming];
+      else if (resolutionType === 'both') resolvedLines = [...chunk.current, ...chunk.incoming];
+      return { ...chunk, resolvedWith: resolutionType, resolvedLines };
+    });
+    
+    updateFileChunks(selectedPath, newChunks);
+  };
+
+  const handleAIResolve = async (chunkId: string) => {
+    if (!selectedPath) return;
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+    
+    updateFileChunks(selectedPath, file.chunks.map(c => c.id === chunkId && c.type === 'conflict' ? { ...c, aiResolving: true } : c));
+    try {
+      const chunk = file.chunks.find(c => c.id === chunkId) as ConflictChunk;
+      if (!chunk) return;
+      const prompt = `Merge this git conflict intelligently. Keep features from both if relevant, fix syntax errors caused by merging, and return ONLY the final merged code.\n\nSOURCE CODE:\n${chunk.current.join('\n')}\n\nINCOMING CODE:\n${chunk.incoming.join('\n')}`;
+      let mergedText = await callGemini(prompt, "You are an expert software developer resolving git conflicts. Output ONLY the raw merged text. Do not output markdown codeblocks (e.g. ```javascript). Do not explain your thought process.");
+      mergedText = mergedText.replace(/^```[\w]*\n?/gm, '').replace(/```$/gm, '').trim();
+
+      const newChunks = file.chunks.map(c => {
+        if (c.id !== chunkId || c.type !== 'conflict') return c;
+        return {
+          ...c, aiResolving: false, resolvedWith: 'ai' as ResolutionType, resolvedLines: mergedText.split('\n')
+        };
+      });
+      updateFileChunks(selectedPath, newChunks);
+      showToast("✨ AI successfully merged the code", "ai");
+    } catch (err) {
+      updateFileChunks(selectedPath, file.chunks.map(c => c.id === chunkId && c.type === 'conflict' ? { ...c, aiResolving: false } : c));
+      showToast("AI merge failed. Check API key.", "error");
+    }
+  };
+
+  const handleAIExplain = async (chunkId: string) => {
+    if (!selectedPath) return;
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+
+    updateFileChunks(selectedPath, file.chunks.map(c => c.id === chunkId && c.type === 'conflict' ? { ...c, aiExplanationLoading: true } : c));
+    try {
+      const chunk = file.chunks.find(c => c.id === chunkId) as ConflictChunk;
+      if (!chunk) return;
+      const prompt = `Source code:\n${chunk.current.join('\n')}\n\nIncoming code:\n${chunk.incoming.join('\n')}\n\nWhat is the difference here and what is each side trying to accomplish? Explain briefly.`;
+      const explanation = await callGemini(prompt, "You are a helpful coding assistant. Explain merge conflicts clearly and concisely in 2 or 3 short sentences.");
+      
+      updateFileChunks(selectedPath, file.chunks.map(c => {
+        if (c.id !== chunkId || c.type !== 'conflict') return c;
+        return { ...c, aiExplanationLoading: false, explanation };
+      }));
+    } catch (err) {
+      updateFileChunks(selectedPath, file.chunks.map(c => c.id === chunkId && c.type === 'conflict' ? { ...c, aiExplanationLoading: false } : c));
+      showToast("Failed to generate explanation.", "error");
+    }
+  };
+
+  const dismissExplanation = (chunkId: string) => {
+    if (!selectedPath) return;
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+    updateFileChunks(selectedPath, file.chunks.map(c => c.id === chunkId && c.type === 'conflict' ? { ...c, explanation: null } : c));
+  };
+
+  const handleRevert = (chunkId: string) => {
+    if (!selectedPath) return;
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+    updateFileChunks(selectedPath, file.chunks.map(chunk => {
+      if (chunk.id !== chunkId || chunk.type !== 'conflict') return chunk;
+      return { ...chunk, resolvedWith: null, resolvedLines: [] };
+    }));
+  };
+
+  const handleCopyFile = () => {
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+    const { content, hasUnresolved } = generateFinalContent(file.chunks, 'source', 'incoming');
+    if (hasUnresolved && !window.confirm('There are unresolved conflicts. Copy anyway?')) return;
+    
+    navigator.clipboard.writeText(content).then(() => showToast('File copied to clipboard!')).catch(() => showToast('Failed to copy', 'error'));
+  };
+
+  const handleDownloadFile = () => {
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return;
+    const { content, hasUnresolved } = generateFinalContent(file.chunks, 'source', 'incoming');
+    if (hasUnresolved && !window.confirm('There are unresolved conflicts. Download anyway?')) return;
+    
+    const blob = new Blob([content], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.path.split('/').pop() || 'resolved_file.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('File downloaded!');
+  };
+
+  const handleExportProject = async () => {
+    const JSZip = (window as any).JSZip;
+    if (!JSZip) return showToast("Archiver not ready yet. Try again in a moment.", "error");
+    
+    const unresolvCount = projectFiles.filter(f => f.status === 'modified' && !f.isResolved).length;
+    if (unresolvCount > 0) {
+      if (!window.confirm(`You still have ${unresolvCount} unresolved files. Export anyway?`)) return;
+    }
+
+    try {
+      const zip = new JSZip();
+      
+      projectFiles.forEach(f => {
+        if (f.status === 'deleted') return; // Skip deleted files
+        
+        let content = f.incomingContent || ""; 
+        if (f.status === 'modified') {
+          content = generateFinalContent(f.chunks, 'source', 'incoming').content;
+        } else if (f.status === 'identical' || f.status === 'binary') {
+          // Note: Binary files are skipped in full ZIP export in this basic implementation 
+          // because we only read text content. In a production app, we'd keep Blob refs.
+          if (f.status === 'identical' && f.sourceContent) content = f.sourceContent;
+          if (f.status === 'binary') return; 
+        }
+        zip.file(f.path, content);
+      });
+
+      const blob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `merged_project.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("Project exported successfully!");
+    } catch (e) {
+      showToast("Error creating ZIP file.", "error");
+    }
+  };
+
+  // Renderers
+  const renderSidebarItem = (file: ProjectFile) => {
+    const isSelected = selectedPath === file.path;
+    const filename = file.path.split('/').pop() || file.path;
+    const folderPath = file.path.substring(0, file.path.lastIndexOf('/'));
+    
+    let Icon = FileIcon;
+    let colorClass = "text-slate-500";
+    let badge = null;
+
+    if (file.status === 'added') {
+      colorClass = "text-emerald-600";
+      badge = <span className="bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wider uppercase">New</span>;
+    } else if (file.status === 'deleted') {
+      colorClass = "text-rose-600";
+      badge = <span className="bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wider uppercase">Del</span>;
+    } else if (file.status === 'modified') {
+      colorClass = file.isResolved ? "text-indigo-600" : "text-amber-600";
+      badge = file.isResolved ? 
+        <span className="bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wider flex items-center gap-1"><Check size={10} /> Done</span> : 
+        <span className="bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wider uppercase">Conf</span>;
+    } else if (file.status === 'identical') {
+       badge = <span className="text-slate-400 text-[10px] font-medium tracking-wider uppercase">Same</span>;
+    }
+
+    return (
+      <button
+        key={file.path}
+        onClick={() => setSelectedPath(file.path)}
+        className={`w-full text-left px-4 py-2.5 flex flex-col gap-1 transition-colors border-l-[3px] ${
+          isSelected ? 'bg-blue-50 border-blue-500' : 'border-transparent hover:bg-slate-100'
+        }`}
+      >
+        <div className="flex items-center justify-between w-full">
+          <div className="flex items-center gap-2 overflow-hidden">
+            <Icon size={14} className={`shrink-0 ${colorClass}`} />
+            <span className={`text-sm truncate font-medium ${isSelected ? 'text-blue-900' : 'text-slate-700'}`}>{filename}</span>
+          </div>
+          <div className="shrink-0 ml-2">{badge}</div>
+        </div>
+        {folderPath && (
+          <div className="text-[11px] text-slate-400 truncate pl-6 font-mono">{folderPath}/</div>
+        )}
+      </button>
+    );
+  };
+
+  const renderFileDiff = () => {
+    if (!selectedPath) return (
+      <div className="flex flex-col items-center justify-center h-full text-slate-400 p-8">
+        <FolderSync size={64} className="mb-4 text-slate-200" />
+        <h3 className="text-xl font-semibold text-slate-600">Select a file</h3>
+        <p>Choose a file from the sidebar to view diffs and resolve conflicts.</p>
+      </div>
+    );
+
+    const file = projectFiles.find(f => f.path === selectedPath);
+    if (!file) return null;
+
+    if (file.status === 'added') {
+      return (
+         <div className="p-8">
+           <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-6 text-center text-emerald-800">
+             <Plus className="mx-auto mb-2 text-emerald-500" size={32} />
+             <h3 className="text-lg font-bold">Added in Incoming</h3>
+             <p className="text-sm mt-1">This file does not exist in the source folder.</p>
+             <pre className="mt-6 text-left text-xs bg-white p-4 rounded border border-emerald-100 overflow-auto max-h-[60vh] font-mono shadow-sm">
+               {file.incomingContent || "Empty file"}
+             </pre>
+           </div>
+         </div>
+      );
+    }
+
+    if (file.status === 'deleted') {
+      return (
+         <div className="p-8">
+           <div className="bg-rose-50 border border-rose-200 rounded-lg p-6 text-center text-rose-800">
+             <Minus className="mx-auto mb-2 text-rose-500" size={32} />
+             <h3 className="text-lg font-bold">Deleted in Incoming</h3>
+             <p className="text-sm mt-1">This file exists in source but was removed in the incoming folder.</p>
+             <pre className="mt-6 text-left text-xs bg-white p-4 rounded border border-rose-100 overflow-auto max-h-[60vh] font-mono shadow-sm opacity-60">
+               {file.sourceContent || "Empty file"}
+             </pre>
+           </div>
+         </div>
+      );
+    }
+
+    if (file.status === 'identical') {
+      return (
+         <div className="p-8">
+           <div className="bg-slate-50 border border-slate-200 rounded-lg p-6 text-center text-slate-600">
+             <Check className="mx-auto mb-2 text-slate-400" size={32} />
+             <h3 className="text-lg font-bold">Files are Identical</h3>
+             <p className="text-sm mt-1">No changes were found in this file.</p>
+           </div>
+         </div>
+      );
+    }
+    
+    if (file.status === 'binary') {
+      return (
+         <div className="p-8">
+           <div className="bg-slate-50 border border-slate-200 rounded-lg p-6 text-center text-slate-600">
+             <Archive className="mx-auto mb-2 text-slate-400" size={32} />
+             <h3 className="text-lg font-bold">Binary File</h3>
+             <p className="text-sm mt-1">Diff view is not available for binary or unsupported files.</p>
+           </div>
+         </div>
+      );
+    }
+
+    // --- MODIFIED FILE RENDER LOGIC ---
+    let lineNum = 1;
+    const renderedChunks = file.chunks.map((chunk) => {
+      if (chunk.type === 'equal') {
+        return (
+          <div key={chunk.id} className="bg-white text-slate-700 border-l-[3px] border-transparent">
+            {chunk.lines.map((line, i) => (
+              <div key={i} className="flex hover:bg-slate-50 group">
+                <div className="w-12 shrink-0 text-right pr-3 select-none text-slate-400 bg-slate-50 border-r border-slate-200 py-0.5">{lineNum++}</div>
+                <div className="pl-4 whitespace-pre-wrap break-all py-0.5">{line || '\n'}</div>
+              </div>
+            ))}
+          </div>
+        );
+      }
+
+      if (chunk.type === 'conflict') {
+        const isResolved = !!chunk.resolvedWith;
+
+        if (isResolved) {
+          const resolvedLines = chunk.resolvedLines.map(line => ({ n: lineNum++, text: line }));
+          const isAI = chunk.resolvedWith === 'ai';
+          return (
+            <div key={chunk.id} className={`relative group border-l-[3px] ${isAI ? 'bg-purple-50/40 border-purple-400' : 'bg-indigo-50/40 border-indigo-400'}`}>
+              <div className="absolute top-1 right-4 opacity-0 group-hover:opacity-100 transition-opacity z-10">
+                <button
+                  onClick={() => handleRevert(chunk.id)}
+                  className={`flex items-center gap-1.5 text-xs font-semibold bg-white shadow-sm px-2.5 py-1 rounded transition-colors font-sans
+                    ${isAI ? 'text-purple-700 border border-purple-200 hover:bg-purple-50' : 'text-indigo-700 border border-indigo-200 hover:bg-indigo-50'}`}
+                >
+                  <RotateCcw size={14} /> Undo Resolution
+                </button>
+              </div>
+              
+              <div className={`flex items-center gap-2 px-4 py-1.5 text-xs font-semibold border-b ${isAI ? 'bg-purple-100/50 text-purple-800 border-purple-200' : 'bg-indigo-100/50 text-indigo-800 border-indigo-200'}`}>
+                <Check size={14} />
+                {chunk.resolvedWith === 'source' ? 'Kept Source Change' : 
+                 chunk.resolvedWith === 'incoming' ? 'Kept Incoming Change' : 
+                 chunk.resolvedWith === 'ai' ? '✨ Merged with AI' : 'Kept Both Changes'}
+              </div>
+
+              {resolvedLines.length === 0 && (
+                <div className={`flex transition-colors ${isAI ? 'hover:bg-purple-100/50 text-purple-300' : 'hover:bg-indigo-100/50 text-indigo-300'}`}>
+                  <div className={`w-12 shrink-0 text-right pr-3 select-none border-r py-0.5 ${isAI ? 'bg-purple-50/50 border-purple-200' : 'bg-indigo-50/50 border-indigo-200'}`}>-</div>
+                  <div className={`pl-4 py-0.5 italic text-xs flex items-center font-sans ${isAI ? 'text-purple-400' : 'text-indigo-400'}`}>Deleted (Empty resolution)</div>
+                </div>
+              )}
+              {resolvedLines.map((lineObj, i) => (
+                <div key={i} className={`flex transition-colors ${isAI ? 'hover:bg-purple-100/50' : 'hover:bg-indigo-100/50'}`}>
+                  <div className={`w-12 shrink-0 text-right pr-3 select-none border-r py-0.5 ${isAI ? 'text-purple-500 bg-purple-50/50 border-purple-200' : 'text-indigo-500 bg-indigo-50/50 border-indigo-200'}`}>{lineObj.n}</div>
+                  <div className={`pl-4 whitespace-pre-wrap break-all py-0.5 ${isAI ? 'text-purple-900' : 'text-indigo-900'}`}>{lineObj.text || '\n'}</div>
+                </div>
+              ))}
+            </div>
+          );
+        }
+
+        // Unresolved Conflict Viewer
+        const m1 = lineNum++;
+        const currentData = chunk.current.map(line => ({ n: lineNum++, text: line }));
+        const m2 = lineNum++;
+        const incomingData = chunk.incoming.map(line => ({ n: lineNum++, text: line }));
+        const m3 = lineNum++;
+        
+        return (
+          <div key={chunk.id} className="my-2 border-y border-slate-300 shadow-sm flex flex-col">
+            {chunk.explanation && (
+              <div className="bg-fuchsia-50 border-b border-fuchsia-200 px-4 py-3 flex gap-3 items-start text-sm order-first">
+                <Sparkles className="text-fuchsia-500 mt-0.5 shrink-0" size={16} />
+                <div className="flex-1 text-fuchsia-900 leading-relaxed font-sans">{chunk.explanation}</div>
+                <button onClick={() => dismissExplanation(chunk.id)} className="text-fuchsia-400 hover:text-fuchsia-700 transition-colors"><X size={16} /></button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-x-3 gap-y-2 px-4 py-2 text-[13px] font-sans font-medium text-slate-600 bg-slate-100 border-b border-slate-300 items-center">
+              <span className="text-slate-500 font-semibold tracking-wide uppercase text-[11px]">Conflict</span>
+              <span className="text-slate-300">|</span>
+              <button onClick={() => handleResolve(chunk.id, 'source')} className="text-blue-600 hover:text-blue-800 hover:underline cursor-pointer transition-colors">Accept Source</button>
+              <span className="text-slate-300">|</span>
+              <button onClick={() => handleResolve(chunk.id, 'incoming')} className="text-emerald-600 hover:text-emerald-800 hover:underline cursor-pointer transition-colors">Accept Incoming</button>
+              <span className="text-slate-300">|</span>
+              <button onClick={() => handleResolve(chunk.id, 'both')} className="text-slate-700 hover:text-slate-900 hover:underline cursor-pointer transition-colors">Accept Both</button>
+              
+              <div className="ml-auto flex items-center gap-3">
+                <button onClick={() => handleAIExplain(chunk.id)} disabled={chunk.aiExplanationLoading} className="text-fuchsia-600 hover:text-fuchsia-800 hover:underline cursor-pointer flex items-center gap-1.5 disabled:opacity-50 transition-colors">
+                  {chunk.aiExplanationLoading ? <Loader2 size={14} className="animate-spin" /> : '✨'} Explain
+                </button>
+                <span className="text-slate-300">|</span>
+                <button onClick={() => handleAIResolve(chunk.id)} disabled={chunk.aiResolving} className="text-purple-600 hover:text-purple-800 hover:underline cursor-pointer flex items-center gap-1.5 disabled:opacity-50 transition-colors">
+                  {chunk.aiResolving ? <Loader2 size={14} className="animate-spin" /> : '✨'} Auto-Merge
+                </button>
+              </div>
+            </div>
+
+            <div className="border-l-[3px] border-blue-500 bg-blue-50/50">
+              <div className="flex bg-blue-100/50 text-blue-700">
+                <div className="w-12 shrink-0 text-right pr-3 select-none opacity-60 border-r border-blue-200 py-0.5">{m1}</div>
+                <div className="pl-4 py-0.5 font-bold">{'<<<<<<<'} Source</div>
+              </div>
+              {currentData.map((lineObj, i) => (
+                <div key={i} className="flex hover:bg-black/5 text-slate-900">
+                  <div className="w-12 shrink-0 text-right pr-3 select-none text-slate-500 border-r border-blue-200 py-0.5 bg-blue-50/30">{lineObj.n}</div>
+                  <div className="pl-4 whitespace-pre-wrap break-all py-0.5">{lineObj.text || '\n'}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="border-l-[3px] border-slate-400 bg-slate-50 text-slate-500">
+              <div className="flex">
+                <div className="w-12 shrink-0 text-right pr-3 select-none opacity-60 border-r border-slate-300 py-0.5 bg-slate-100/50">{m2}</div>
+                <div className="pl-4 py-0.5 font-bold">{'======='}</div>
+              </div>
+            </div>
+
+            <div className="border-l-[3px] border-emerald-500 bg-emerald-50/50">
+              {incomingData.map((lineObj, i) => (
+                <div key={i} className="flex hover:bg-black/5 text-slate-900">
+                  <div className="w-12 shrink-0 text-right pr-3 select-none text-slate-500 border-r border-emerald-200 py-0.5 bg-emerald-50/30">{lineObj.n}</div>
+                  <div className="pl-4 whitespace-pre-wrap break-all py-0.5">{lineObj.text || '\n'}</div>
+                </div>
+              ))}
+              <div className="flex bg-emerald-100/50 text-emerald-700">
+                <div className="w-12 shrink-0 text-right pr-3 select-none opacity-60 border-r border-emerald-200 py-0.5">{m3}</div>
+                <div className="pl-4 py-0.5 font-bold">{`>>>>>>>`} Incoming</div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+      return null;
+    });
+
+    return (
+      <div className="flex flex-col h-full bg-slate-50">
+        <div className="flex items-center justify-between px-6 py-3 bg-white border-b border-slate-200 shrink-0">
+          <div className="flex items-center gap-3">
+             <FileDiff size={20} className="text-slate-400" />
+             <h2 className="font-semibold text-slate-800 text-sm">{file.path}</h2>
+             {file.isResolved && <span className="bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full text-xs font-bold tracking-wide">Resolved</span>}
+             {!file.isResolved && <span className="bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full text-xs font-bold tracking-wide">Conflicts remaining</span>}
+          </div>
+          <div className="flex gap-2">
+            <button onClick={handleCopyFile} className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors" title="Copy Resolved File"><Copy size={18} /></button>
+            <button onClick={handleDownloadFile} className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors" title="Download Resolved File"><Download size={18} /></button>
+          </div>
+        </div>
+        <div className="flex-1 overflow-auto bg-white font-mono text-[13px] leading-relaxed pb-8">
+          {renderedChunks}
+        </div>
+      </div>
+    );
+  };
+
+  const totalConflicts = projectFiles.filter(f => f.status === 'modified' && !f.isResolved).length;
+  const filteredFiles = projectFiles.filter(f => f.path.toLowerCase().includes(searchQuery.toLowerCase()));
+
+  return (
+    <div className="h-screen flex flex-col bg-slate-50 text-slate-900 font-sans overflow-hidden">
+      {/* HEADER */}
+      <header className="bg-white border-b border-slate-200 shrink-0 z-20">
+        <div className="px-6 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="bg-blue-600 p-2 rounded-lg shadow-sm">
+              <FolderSync className="text-white" size={20} />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-800 tracking-tight leading-tight">MergeAI Workspace</h1>
+              <p className="text-[11px] text-slate-500 font-medium tracking-wide uppercase">Folder Resolution</p>
+            </div>
+          </div>
+          
+          {isComparingMode && (
+            <div className="flex items-center gap-6">
+              {totalConflicts > 0 ? (
+                <div className="flex items-center gap-2 text-amber-700 bg-amber-50 px-4 py-1.5 rounded-full text-sm font-semibold border border-amber-200 shadow-sm">
+                  <AlertCircle size={16} />
+                  <span>{totalConflicts} file{totalConflicts > 1 ? 's' : ''} need resolution</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-emerald-700 bg-emerald-50 px-4 py-1.5 rounded-full text-sm font-semibold border border-emerald-200 shadow-sm">
+                  <Check size={16} />
+                  <span>Ready to export</span>
+                </div>
+              )}
+              
+              <button 
+                onClick={handleExportProject}
+                className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-all shadow-sm focus:ring-4 focus:ring-blue-100"
+              >
+                <Archive size={16} /> Export Project (.zip)
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* MAIN CONTENT */}
+      <main className="flex-1 flex overflow-hidden">
+        {!isComparingMode ? (
+          // UPLOAD STATE
+          <div className="flex-1 overflow-auto p-8">
+            <div className="bg-white p-10 rounded-2xl shadow-sm border border-slate-200 max-w-5xl mx-auto mt-10">
+              <div className="text-center mb-12">
+                <h2 className="text-3xl font-bold text-slate-800 mb-3">Resolve Folder Conflicts</h2>
+                <p className="text-slate-500 max-w-xl mx-auto">Upload your current project folder and the incoming folder. We'll find the differences and help you merge them file-by-file.</p>
+              </div>
+              
+              <div className="grid md:grid-cols-2 gap-8 relative">
+                <FolderUploader 
+                  label="Source Folder"
+                  description="Your local working directory."
+                  accentColor="rose"
+                  fileCount={sourceFiles.length}
+                  onFilesSelect={(files) => setSourceFiles(Array.from(files))}
+                  onClear={() => setSourceFiles([])}
+                />
+                
+                <div className="hidden md:flex absolute inset-y-0 left-1/2 -translate-x-1/2 items-center justify-center">
+                  <div className="bg-white p-2.5 rounded-full border border-slate-200 text-slate-400 z-10 shadow-sm">
+                    <ArrowRight size={20} />
+                  </div>
+                  <div className="absolute inset-y-0 w-px bg-slate-200 -z-10"></div>
+                </div>
+
+                <FolderUploader 
+                  label="Incoming Folder"
+                  description="The new directory to merge in."
+                  accentColor="emerald"
+                  fileCount={incomingFiles.length}
+                  onFilesSelect={(files) => setIncomingFiles(Array.from(files))}
+                  onClear={() => setIncomingFiles([])}
+                />
+              </div>
+
+              <div className="mt-12 flex justify-center">
+                <button
+                  onClick={processFolders}
+                  disabled={sourceFiles.length === 0 || incomingFiles.length === 0 || isProcessing}
+                  className="px-8 py-3.5 bg-slate-800 text-white font-semibold rounded-xl shadow-md hover:bg-slate-900 focus:ring-4 focus:ring-slate-200 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center gap-3 text-lg"
+                >
+                  {isProcessing ? <><Loader2 size={20} className="animate-spin" /> Scanning Folders...</> : 'Find Conflicts'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          // WORKSPACE STATE
+          <div className="flex-1 flex overflow-hidden">
+            {/* SIDEBAR */}
+            <div className="w-72 shrink-0 bg-white border-r border-slate-200 flex flex-col z-10 shadow-[2px_0_10px_rgba(0,0,0,0.02)]">
+              <div className="p-4 border-b border-slate-100 flex flex-col gap-3">
+                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-2">
+                  <Menu size={14} /> Project Files ({projectFiles.length})
+                </h3>
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input 
+                    type="text" 
+                    placeholder="Search files..." 
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-3 py-1.5 bg-slate-100 border-none rounded-md text-sm focus:ring-2 focus:ring-blue-500 outline-none transition-shadow"
+                  />
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto">
+                {filteredFiles.length > 0 ? (
+                  filteredFiles.map(renderSidebarItem)
+                ) : (
+                  <div className="p-6 text-center text-sm text-slate-400">No files found matching search.</div>
+                )}
+              </div>
+              <div className="p-4 border-t border-slate-100 bg-slate-50">
+                 <button 
+                  onClick={() => { setIsComparingMode(false); setProjectFiles([]); setSelectedPath(null); }}
+                  className="w-full py-2 text-sm font-medium text-slate-600 bg-white border border-slate-300 rounded hover:bg-slate-100 transition-colors"
+                 >
+                   Reset Workspace
+                 </button>
+              </div>
+            </div>
+            
+            {/* DIFF VIEWER */}
+            <div className="flex-1 overflow-hidden">
+              {renderFileDiff()}
+            </div>
+          </div>
+        )}
+      </main>
+      
+      <Toast message={toast.message} type={toast.type} onClose={() => setToast({ message: '', type: 'success' })} />
+      
+    </div>
+  );
+}

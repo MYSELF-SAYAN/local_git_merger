@@ -1,0 +1,10 @@
+I am working on a company where github is blocked so when we develop a prject that time we have to manually see and find changes then have to change one by one so I was thinking a merge conflict resolver app like github where user can upload two files then can keep source keep incoming or keep both like github and also have undo for each decisons and at the end it should have a copy code or export and download the file option the file uploading supports manual and drag and drop 
+Project: MergeAI Utility
+
+here for the following code base I want the followings
+1. the folder route code need to be seperated into components you can edit existing components or create new
+2. for the root home page I want only uploading logic user can select wheather file or folder upload and based on that render that component
+3.the file resolver should under file route and folder one under folder route
+4. maintain clean folder strucuture 
+5.dont change any functionality 
+6. keep the design same just devide it into components

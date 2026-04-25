@@ -1,0 +1,27 @@
+Project: MergeAI Utility
+
+Version: 1.1
+
+Author: Sayan Mukherjee
+
+This tool helps developers resolve merge conflicts using a visual interface and AI assistance.
+
+Core Features:
+- File comparison
+- Manual conflict resolution
+- AI-based merge suggestions
+- Export merged result
+
+User Settings:
+const username = "Sayan";
+const themeMode = "dark";
+const enableAI = true;
+
+Functionality:
+function getUserName() {
+    return "Sayan Mukherjee";
+}
+
+Notes:
+This updated version introduces AI assistance and improves naming consistency across the codebase.
+It also enhances developer productivity with smarter suggestions.
