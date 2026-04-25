@@ -137,6 +137,28 @@ export default function App() {
     return { content: lines.join('\n'), hasUnresolved };
   };
 
+  const isTextFile = (filename: string): boolean => {
+    const ext = filename.split('.').pop()?.toLowerCase();
+    const textExts = ['txt', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'json', 'md', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'php', 'rb', 'sh', 'env', 'xml', 'yaml', 'yml'];
+    return !!ext && textExts.includes(ext);
+  };
+
+  const handleSourceFileSelect = (file: File) => {
+    if (!isTextFile(file.name)) {
+      showToast("Only editable text files are allowed. Images, videos, CSV, etc. are not supported.", "error");
+      return;
+    }
+    setSourceFile(file);
+  };
+
+  const handleIncomingFileSelect = (file: File) => {
+    if (!isTextFile(file.name)) {
+      showToast("Only editable text files are allowed. Images, videos, CSV, etc. are not supported.", "error");
+      return;
+    }
+    setIncomingFile(file);
+  };
+
   const showToast = (message: string, type: 'success' | 'error' | 'ai' = 'success') => {
     setToast({ message, type });
   };
@@ -254,7 +276,7 @@ export default function App() {
                 description="The local file you are working on."
                 accentColor="rose"
                 file={sourceFile}
-                onFileSelect={setSourceFile}
+                onFileSelect={handleSourceFileSelect}
                 onClear={() => setSourceFile(null)}
               />
 
@@ -270,7 +292,7 @@ export default function App() {
                 description="The new file containing changes."
                 accentColor="emerald"
                 file={incomingFile}
-                onFileSelect={setIncomingFile}
+                onFileSelect={handleIncomingFileSelect}
                 onClear={() => setIncomingFile(null)}
               />
             </div>

@@ -17,7 +17,7 @@ import { FileDiffViewer } from '@/components/FileDiffViewer';
 import Link from 'next/link';
 const isTextFile = (filename: string): boolean => {
   const ext = filename.split('.').pop()?.toLowerCase();
-  const textExts = ['txt', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'json', 'md', 'csv', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'php', 'rb', 'sh', 'env', 'xml', 'yaml', 'yml'];
+  const textExts = ['txt', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'json', 'md', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'php', 'rb', 'sh', 'env', 'xml', 'yaml', 'yml'];
   return !!ext && textExts.includes(ext);
 };
 
