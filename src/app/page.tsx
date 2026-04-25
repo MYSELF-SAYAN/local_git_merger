@@ -8,12 +8,12 @@ export default function Home() {
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2">
+          <Link href="/" className="flex items-center gap-2">
             <div className="bg-blue-600 p-2 rounded-lg">
               <SplitSquareHorizontal className="text-white" size={20} />
             </div>
             <h1 className="text-lg font-bold text-slate-800 tracking-tight">Merge Resolve</h1>
-          </div>
+          </Link>
         </div>
       </header>
 

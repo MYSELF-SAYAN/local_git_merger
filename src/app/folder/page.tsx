@@ -14,7 +14,7 @@ import { Toast } from '@/components/Toast';
 import { FolderUploader } from '@/components/FolderUploader';
 import { SidebarItem } from '@/components/SidebarItem';
 import { FileDiffViewer } from '@/components/FileDiffViewer';
-
+import Link from 'next/link';
 const isTextFile = (filename: string): boolean => {
   const ext = filename.split('.').pop()?.toLowerCase();
   const textExts = ['txt', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'json', 'md', 'csv', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'php', 'rb', 'sh', 'env', 'xml', 'yaml', 'yml'];
@@ -279,12 +279,12 @@ export default function FolderPage() {
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
         <div className="max-w-[1600px] mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-4">
+          <Link href="/" className="flex items-center gap-4">
             <div className="bg-blue-600 p-2 rounded-lg">
               <SplitSquareHorizontal className="text-white" size={20} />
             </div>
             <h1 className="text-lg font-bold text-slate-800 tracking-tight hidden sm:block">Folder Merge</h1>
-          </div>
+          </Link>
 
           {isComparingMode && (
             <div className="flex gap-2">
